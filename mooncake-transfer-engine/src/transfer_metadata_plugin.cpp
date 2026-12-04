@@ -14,6 +14,8 @@
 
 #include "transfer_metadata_plugin.h"
 
+#include <algorithm>
+#include <chrono>
 #include <arpa/inet.h>
 #include <bits/stdint-uintn.h>
 #include <fcntl.h>
@@ -873,7 +875,10 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     }
 
     virtual int sendProbe(std::string ip_or_host_name, uint16_t rpc_port,
-                          const Json::Value &local, Json::Value &peer) {
+                          const Json::Value &local, Json::Value &peer,
+                          uint64_t *rtt_us = nullptr) {
+        if (rtt_us) *rtt_us = 0;
+        const auto started_at = std::chrono::steady_clock::now();
         struct addrinfo hints;
         struct addrinfo *result, *rp;
         memset(&hints, 0, sizeof(hints));
@@ -895,6 +900,14 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         for (rp = result; rp; rp = rp->ai_next) {
             ret = doSendProbe(rp, local, peer);
             if (ret == 0) {
+                if (rtt_us) {
+                    const auto elapsed =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - started_at)
+                            .count();
+                    *rtt_us =
+                        static_cast<uint64_t>(std::max<int64_t>(1, elapsed));
+                }
                 freeaddrinfo(result);
                 return 0;
             }
@@ -1171,8 +1184,9 @@ struct SocketHandShakePlugin : public HandShakePlugin {
             return ret;
         }
 
-        ret = writeString(conn_fd, HandShakeRequestType::Probe,
-                          Json::FastWriter{}.write(local_probe));
+        const std::string encoded_probe =
+            Json::FastWriter{}.write(local_probe);
+        ret = writeString(conn_fd, HandShakeRequestType::Probe, encoded_probe);
         if (ret) {
             LOG(ERROR)
                 << "SocketHandShakePlugin: failed to send probe message: "

@@ -3,6 +3,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <glog/logging.h>
 
@@ -68,6 +69,8 @@ struct MasterConfig {
     int64_t global_file_segment_size;
     std::string memory_allocator;
     std::string allocation_strategy;
+    bool active_push_hijack = false;
+    std::string storage_groups_config;
 
     // HTTP metadata server configuration
     bool enable_http_metadata_server;
@@ -211,6 +214,8 @@ class MasterServiceSupervisorConfig {
     BufferAllocatorType memory_allocator = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type =
         AllocationStrategyType::RANDOM;
+    bool active_push_hijack = false;
+    std::string storage_groups_config;
     uint64_t put_start_discard_timeout_sec = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     bool enable_disk_eviction = true;
@@ -378,6 +383,8 @@ class MasterServiceSupervisorConfig {
             allocation_strategy_type = AllocationStrategyType::RANDOM;
         }
 
+        active_push_hijack = config.active_push_hijack;
+        storage_groups_config = config.storage_groups_config;
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
         enable_disk_eviction = config.enable_disk_eviction;
@@ -533,6 +540,8 @@ class WrappedMasterServiceConfig {
     BufferAllocatorType memory_allocator = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type =
         AllocationStrategyType::RANDOM;
+    bool active_push_hijack = false;
+    std::string storage_groups_config;
     uint64_t put_start_discard_timeout_sec = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     bool enable_disk_eviction = true;
@@ -663,6 +672,8 @@ class WrappedMasterServiceConfig {
             allocation_strategy_type = AllocationStrategyType::RANDOM;
         }
 
+        active_push_hijack = config.active_push_hijack;
+        storage_groups_config = config.storage_groups_config;
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
 
@@ -754,6 +765,8 @@ class WrappedMasterServiceConfig {
         global_file_segment_size = config.global_file_segment_size;
         memory_allocator = config.memory_allocator;
         allocation_strategy_type = config.allocation_strategy_type;
+        active_push_hijack = config.active_push_hijack;
+        storage_groups_config = config.storage_groups_config;
         enable_disk_eviction = config.enable_disk_eviction;
         quota_bytes = config.quota_bytes;
         enable_multi_tenants = config.enable_multi_tenants;
@@ -823,6 +836,8 @@ class MasterServiceConfigBuilder {
     BufferAllocatorType memory_allocator_ = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type_ =
         AllocationStrategyType::RANDOM;
+    bool active_push_hijack_ = false;
+    std::string storage_groups_config_;
     bool enable_disk_eviction_ = true;
     uint64_t quota_bytes_ = 0;
     bool enable_multi_tenants_ = false;
@@ -853,6 +868,16 @@ class MasterServiceConfigBuilder {
 
    public:
     MasterServiceConfigBuilder() = default;
+
+    MasterServiceConfigBuilder& set_active_push_hijack(bool enabled) {
+        active_push_hijack_ = enabled;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_storage_groups_config(std::string path) {
+        storage_groups_config_ = std::move(path);
+        return *this;
+    }
 
     MasterServiceConfigBuilder& set_default_kv_lease_ttl(uint64_t ttl) {
         default_kv_lease_ttl_ = ttl;
@@ -1210,6 +1235,8 @@ class MasterServiceConfig {
     BufferAllocatorType memory_allocator = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type =
         AllocationStrategyType::RANDOM;
+    bool active_push_hijack = false;
+    std::string storage_groups_config;
     uint64_t put_start_discard_timeout_sec = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     bool enable_disk_eviction = true;
@@ -1302,6 +1329,8 @@ class MasterServiceConfig {
         memory_allocator =
             config.enable_cxl ? cxl_allocator_type : config.memory_allocator;
         allocation_strategy_type = config.allocation_strategy_type;
+        active_push_hijack = config.active_push_hijack;
+        storage_groups_config = config.storage_groups_config;
         enable_disk_eviction = config.enable_disk_eviction;
         quota_bytes = config.quota_bytes;
         enable_multi_tenants = config.enable_multi_tenants;
@@ -1370,6 +1399,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.global_file_segment_size = global_file_segment_size_;
     config.memory_allocator = memory_allocator_;
     config.allocation_strategy_type = allocation_strategy_type_;
+    config.active_push_hijack = active_push_hijack_;
+    config.storage_groups_config = storage_groups_config_;
     config.put_start_discard_timeout_sec = put_start_discard_timeout_sec_;
     config.put_start_release_timeout_sec = put_start_release_timeout_sec_;
     config.enable_disk_eviction = enable_disk_eviction_;

@@ -49,6 +49,10 @@ class WrappedMasterService {
         ErrorCode>
     BatchQueryIp(const std::vector<UUID>& client_ids);
 
+    tl::expected<void, ErrorCode> ReportNetworkTransferSamples(
+        const UUID& reporter_client_id, uint64_t sequence,
+        const std::vector<NetworkTransferSample>& samples);
+
     tl::expected<std::vector<std::string>, ErrorCode> BatchReplicaClear(
         const std::vector<std::string>& object_keys, const UUID& client_id,
         const std::string& segment_name);
@@ -65,6 +69,17 @@ class WrappedMasterService {
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const std::string& tenant_id = "default");
+
+    // Requester-aware variants used by storage-group replica selection. The
+    // legacy RPCs above intentionally keep their existing signatures.
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForRequester(
+        const std::string& key, const std::string& tenant_id,
+        const std::optional<UUID>& requester_client_id);
+
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForRequester(
+        const std::vector<std::string>& keys, const std::string& tenant_id,
+        const std::optional<UUID>& requester_client_id);
 
     // Read-only admin variants: no lease grants, no promotion, no metric
     // updates.

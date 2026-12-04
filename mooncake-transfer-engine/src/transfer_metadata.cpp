@@ -1635,14 +1635,16 @@ int TransferMetadata::sendNotify(const std::string &peer_server_name,
     return 0;
 }
 
-int TransferMetadata::sendProbe(const std::string &peer_server_name) {
+int TransferMetadata::sendProbe(const std::string &peer_server_name,
+                                uint64_t *rtt_us) {
     RpcMetaDesc peer_location;
     if (getRpcMetaEntry(peer_server_name, peer_location)) {
         return ERR_METADATA;
     }
     Json::Value local(Json::objectValue), peer;
     int ret = handshake_plugin_->sendProbe(peer_location.ip_or_host_name,
-                                           peer_location.rpc_port, local, peer);
+                                           peer_location.rpc_port, local, peer,
+                                           rtt_us);
     if (ret) return ret;
     return 0;
 }

@@ -220,7 +220,8 @@ class TransferEngine {
     int sendNotifyByName(std::string remote_agent,
                          TransferMetadata::NotifyDesc notify_msg);
 
-    PeerLiveness probePeerAliveByID(SegmentID target_id);
+    PeerLiveness probePeerAliveByID(SegmentID target_id,
+                                    uint64_t* rtt_us = nullptr);
 
     Status getTransferStatus(BatchID batch_id, size_t task_id,
                              TransferStatus& status);

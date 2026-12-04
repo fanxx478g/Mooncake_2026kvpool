@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <chrono>
 #include <cassert>
 #include <limits>
@@ -237,8 +238,10 @@ int TransferEngine::sendNotifyByName(std::string remote_agent,
     return impl_->sendNotifyByName(std::move(remote_agent), notify_msg);
 }
 
-PeerLiveness TransferEngine::probePeerAliveByID(SegmentID target_id) {
-    return impl_->probePeerAliveByID(target_id) == 0
+PeerLiveness TransferEngine::probePeerAliveByID(SegmentID target_id,
+                                                uint64_t* rtt_us) {
+    if (rtt_us) *rtt_us = 0;
+    return impl_->probePeerAliveByID(target_id, rtt_us) == 0
                ? PeerLiveness::Alive
                : PeerLiveness::Unreachable;
 }
@@ -737,12 +740,22 @@ int TransferEngine::sendNotifyByName(std::string remote_agent,
         return impl_->sendNotifyByName(std::move(remote_agent), notify_msg);
 }
 
-PeerLiveness TransferEngine::probePeerAliveByID(SegmentID target_id) {
+PeerLiveness TransferEngine::probePeerAliveByID(SegmentID target_id,
+                                                uint64_t* rtt_us) {
+    if (rtt_us) *rtt_us = 0;
     if (use_tent_) {
+        const auto started_at = std::chrono::steady_clock::now();
         auto status = impl_tent_->probePeerAliveByID(target_id);
+        if (status.ok() && rtt_us) {
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - started_at)
+                    .count();
+            *rtt_us = static_cast<uint64_t>(std::max<int64_t>(1, elapsed));
+        }
         return status.ok() ? PeerLiveness::Alive : PeerLiveness::Unreachable;
     }
-    return impl_->probePeerAliveByID(target_id) == 0
+    return impl_->probePeerAliveByID(target_id, rtt_us) == 0
                ? PeerLiveness::Alive
                : PeerLiveness::Unreachable;
 }

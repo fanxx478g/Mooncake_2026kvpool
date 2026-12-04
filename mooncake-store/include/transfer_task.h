@@ -1,9 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -18,6 +20,7 @@
 #include "transfer_engine.h"
 #include "types.h"
 #include "replica.h"
+#include "rpc_types.h"
 #include "storage_backend.h"
 #include "client_metric.h"
 #ifdef USE_NOF
@@ -40,6 +43,18 @@ enum class TransferStrategy {
 enum class OffloadBufferAccess {
     kTransferEngine,
     kLocalAddress,
+};
+
+using TransferObservationCallback =
+    std::function<void(const NetworkTransferSample&)>;
+
+struct TransferObservationContext {
+    std::string remote_endpoint;
+    std::string protocol;
+    NetworkTransferDirection direction{NetworkTransferDirection::READ};
+    uint64_t transferred_bytes{0};
+    std::chrono::steady_clock::time_point started_at{
+        std::chrono::steady_clock::now()};
 };
 
 /**
@@ -217,11 +232,13 @@ class FilereadOperationState : public OperationState {
 class TransferEngineOperationState : public OperationState {
    public:
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size)
+                                 size_t batch_size,
+                                 std::function<void(ErrorCode)> on_completed = {})
         : engine_(engine),
           batch_id_(batch_id),
           batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+          start_ts_(getCurrentTimeInMilli()),
+          on_completed_(std::move(on_completed)) {}
 
     ~TransferEngineOperationState() { engine_.freeBatchID(batch_id_); }
 
@@ -247,6 +264,7 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    std::function<void(ErrorCode)> on_completed_;
 };
 
 /**
@@ -537,7 +555,8 @@ class TransferSubmitter {
                                std::shared_ptr<StorageBackend>& backend,
                                const std::string& local_hostname,
                                TransferMetric* transfer_metric = nullptr,
-                               int numa_socket_id = 0);
+                               int numa_socket_id = 0,
+                               TransferObservationCallback callback = {});
 
     /**
      * @brief Submit an asynchronous transfer operation
@@ -613,6 +632,7 @@ class TransferSubmitter {
     bool memcpy_enabled_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
+    TransferObservationCallback observation_callback_;
 
     /**
      * @brief Select the optimal transfer strategy
@@ -680,7 +700,8 @@ class TransferSubmitter {
                                TransferRequest::OpCode op);
 
     std::optional<TransferFuture> submitTransfer(
-        std::vector<TransferRequest>& requests);
+        std::vector<TransferRequest>& requests,
+        std::optional<TransferObservationContext> observation = std::nullopt);
 };
 
 }  // namespace mooncake

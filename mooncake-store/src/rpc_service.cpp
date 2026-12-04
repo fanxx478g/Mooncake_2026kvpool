@@ -98,6 +98,17 @@ WrappedMasterService::CalcCacheStats() {
     return MasterMetricManager::instance().calculate_cache_stats();
 }
 
+tl::expected<void, ErrorCode>
+WrappedMasterService::ReportNetworkTransferSamples(
+    const UUID& reporter_client_id, uint64_t sequence,
+    const std::vector<NetworkTransferSample>& samples) {
+    ScopedVLogTimer timer(1, "ReportNetworkTransferSamples");
+    timer.LogRequest("reporter_client_id=", reporter_client_id,
+                     ", sequence=", sequence, ", samples=", samples.size());
+    return master_service_.ReportNetworkTransferSamples(reporter_client_id,
+                                                        sequence, samples);
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
     const std::string& key, const std::string& tenant_id) {
     return execute_rpc(
@@ -281,6 +292,29 @@ WrappedMasterService::GetReplicaList(const std::string& key,
         });
 }
 
+tl::expected<GetReplicaListResponse, ErrorCode>
+WrappedMasterService::GetReplicaListForRequester(
+    const std::string& key, const std::string& tenant_id,
+    const std::optional<UUID>& requester_client_id) {
+    return execute_rpc(
+        "GetReplicaListForRequester",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.GetReplicaList(
+                        key, resolved_tenant_id, requester_client_id);
+                });
+        },
+        [&](auto& timer) { timer.LogRequest("key=", key); },
+        [] { MasterMetricManager::instance().inc_get_replica_list_requests(); },
+        [] {
+            MasterMetricManager::instance().inc_get_replica_list_failures();
+        });
+}
+
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                           const std::string& tenant_id) {
@@ -325,6 +359,38 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
             .inc_batch_get_replica_list_partial_success(failure_count);
     }
 
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+WrappedMasterService::BatchGetReplicaListForRequester(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    const std::optional<UUID>& requester_client_id) {
+    ScopedVLogTimer timer(1, "BatchGetReplicaListForRequester");
+    timer.LogRequest("keys_count=", keys.size());
+    MasterMetricManager::instance().inc_batch_get_replica_list_requests(
+        keys.size());
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchGetReplicaList(
+                keys, resolved_tenant_id, requester_client_id);
+        });
+    size_t failure_count = 0;
+    for (const auto& result : results) {
+        failure_count += static_cast<size_t>(!result.has_value());
+    }
+    if (failure_count == keys.size()) {
+        MasterMetricManager::instance().inc_batch_get_replica_list_failures(
+            failure_count);
+    } else if (failure_count != 0) {
+        MasterMetricManager::instance()
+            .inc_batch_get_replica_list_partial_success(failure_count);
+    }
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
@@ -388,7 +454,7 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
 tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
     const UUID& client_id, const ObjectMeta& object_meta,
     ReplicaType replica_type, const std::string& tenant_id) {
-    return execute_rpc(
+    auto result = execute_rpc(
         "PutEnd",
         [&] {
             return WithRequestTenant(master_service_.IsTenantQuotaEnabled()
@@ -406,12 +472,13 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
         },
         [] { MasterMetricManager::instance().inc_put_end_requests(); },
         [] { MasterMetricManager::instance().inc_put_end_failures(); });
+    return result;
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::PutRevoke(
     const UUID& client_id, const std::string& key, ReplicaType replica_type,
     const std::string& tenant_id) {
-    return execute_rpc(
+    auto result = execute_rpc(
         "PutRevoke",
         [&] {
             return WithRequestTenant(master_service_.IsTenantQuotaEnabled()
@@ -429,6 +496,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutRevoke(
         },
         [] { MasterMetricManager::instance().inc_put_revoke_requests(); },
         [] { MasterMetricManager::instance().inc_put_revoke_failures(); });
+    return result;
 }
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
@@ -1736,6 +1804,9 @@ void RegisterRpcService(
         &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::BatchQueryIp>(
         &wrapped_master_service);
+    server.register_handler<
+        &mooncake::WrappedMasterService::ReportNetworkTransferSamples>(
+        &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::BatchReplicaClear>(
         &wrapped_master_service);
     server.register_handler<
@@ -1743,9 +1814,15 @@ void RegisterRpcService(
         &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::GetReplicaList>(
         &wrapped_master_service);
+    server.register_handler<
+        &mooncake::WrappedMasterService::GetReplicaListForRequester>(
+        &wrapped_master_service);
     server
         .register_handler<&mooncake::WrappedMasterService::BatchGetReplicaList>(
             &wrapped_master_service);
+    server.register_handler<
+        &mooncake::WrappedMasterService::BatchGetReplicaListForRequester>(
+        &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::PutStart>(
         &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::PutEnd>(

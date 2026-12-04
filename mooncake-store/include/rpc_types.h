@@ -303,6 +303,31 @@ struct TaskCompleteRequest {
 };
 YLT_REFL(TaskCompleteRequest, id, status, message);
 
+enum class NetworkTransferDirection : uint8_t {
+    READ = 0,
+    WRITE = 1,
+};
+
+// Raw transfer observations are aggregated by NetworkSampleCollector before
+// being reported to the Master. remote_client_id is intentionally optional:
+// the Master resolves the owner from remote_endpoint when it is not supplied.
+struct NetworkTransferSample {
+    std::optional<UUID> remote_client_id;
+    std::string remote_endpoint;
+    std::string protocol;
+    NetworkTransferDirection direction{NetworkTransferDirection::READ};
+    uint64_t transferred_bytes{0};
+    uint64_t duration_us{0};
+    double effective_bandwidth_bps{0.0};
+    double rtt_us{0.0};
+    uint32_t bandwidth_sample_count{0};
+    uint32_t rtt_sample_count{0};
+    bool success{false};
+};
+YLT_REFL(NetworkTransferSample, remote_client_id, remote_endpoint, protocol,
+         direction, transferred_bytes, duration_us, effective_bandwidth_bps,
+         rtt_us, bandwidth_sample_count, rtt_sample_count, success);
+
 struct BatchGetOffloadObjectResponse {
     uint64_t batch_id;
     std::vector<uint64_t> pointers;

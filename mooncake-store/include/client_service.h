@@ -24,6 +24,7 @@
 #include "types.h"
 #include "replica.h"
 #include "master_metric_manager.h"
+#include "network_sample_collector.h"
 #include "count_min_sketch.h"
 #include "local_hot_cache.h"
 #include "pinned_buffer_pool.h"
@@ -915,6 +916,22 @@ class Client {
     std::shared_ptr<TransferEngine> transfer_engine_;
     MasterClient master_client_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
+
+    bool network_metrics_reporting_enabled_{false};
+    size_t network_window_size_{10};
+    std::chrono::milliseconds network_rtt_probe_interval_{1000};
+    std::shared_ptr<NetworkSampleCollector> network_sample_collector_;
+    std::atomic<bool> network_reporting_peer_supported_{true};
+    std::thread network_probe_thread_;
+    std::atomic<bool> network_probe_running_{false};
+    std::mutex network_probe_wait_mutex_;
+    std::condition_variable network_probe_cv_;
+
+    void FlushNetworkTransferSamples();
+    void StartNetworkProbe();
+    void StopNetworkProbe();
+    void NetworkProbeThreadMain();
+    void ProbeKnownNetworkPeers();
 
     // Mutex to protect mounted_segments_
     mutable std::mutex mounted_segments_mutex_;

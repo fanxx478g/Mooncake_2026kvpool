@@ -90,6 +90,24 @@ MasterMetricManager::MasterMetricManager()
       get_replica_list_failures_(
           "master_get_replica_list_failures_total",
           "Total number of failed GetReplicaList requests"),
+      storage_group_alloc_success_(
+          "master_storage_group_alloc_success_total",
+          "Total number of successful storage-group allocations"),
+      storage_group_alloc_failure_(
+          "master_storage_group_alloc_failure_total",
+          "Total number of failed storage-group allocations"),
+      storage_group_put_success_(
+          "master_storage_group_put_success_total",
+          "Total number of completed storage-group writes"),
+      storage_group_put_failure_(
+          "master_storage_group_put_failure_total",
+          "Total number of revoked storage-group writes"),
+      storage_group_get_success_(
+          "master_storage_group_get_success_total",
+          "Total number of cost-routed storage-group reads"),
+      storage_group_get_failure_(
+          "master_storage_group_get_failure_total",
+          "Total number of storage-group reads using fallback order"),
       get_replica_list_by_regex_requests_(
           "master_get_replica_list_by_regex_requests_total",
           "Total number of GetReplicaListByRegex requests received"),
@@ -531,6 +549,12 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     put_revoke_failures_.inc(0);
     get_replica_list_requests_.inc(0);
     get_replica_list_failures_.inc(0);
+    storage_group_alloc_success_.inc(0);
+    storage_group_alloc_failure_.inc(0);
+    storage_group_put_success_.inc(0);
+    storage_group_put_failure_.inc(0);
+    storage_group_get_success_.inc(0);
+    storage_group_get_failure_.inc(0);
     get_replica_list_by_regex_requests_.inc(0);
     get_replica_list_by_regex_failures_.inc(0);
     exist_key_requests_.inc(0);
@@ -969,6 +993,24 @@ void MasterMetricManager::inc_get_replica_list_requests(int64_t val) {
 }
 void MasterMetricManager::inc_get_replica_list_failures(int64_t val) {
     get_replica_list_failures_.inc(val);
+}
+void MasterMetricManager::inc_storage_group_alloc_success(int64_t val) {
+    storage_group_alloc_success_.inc(val);
+}
+void MasterMetricManager::inc_storage_group_alloc_failure(int64_t val) {
+    storage_group_alloc_failure_.inc(val);
+}
+void MasterMetricManager::inc_storage_group_put_success(int64_t val) {
+    storage_group_put_success_.inc(val);
+}
+void MasterMetricManager::inc_storage_group_put_failure(int64_t val) {
+    storage_group_put_failure_.inc(val);
+}
+void MasterMetricManager::inc_storage_group_get_success(int64_t val) {
+    storage_group_get_success_.inc(val);
+}
+void MasterMetricManager::inc_storage_group_get_failure(int64_t val) {
+    storage_group_get_failure_.inc(val);
 }
 void MasterMetricManager::inc_get_replica_list_by_regex_requests(int64_t val) {
     get_replica_list_by_regex_requests_.inc(val);
@@ -1844,6 +1886,12 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(put_revoke_failures_);
     serialize_metric(get_replica_list_requests_);
     serialize_metric(get_replica_list_failures_);
+    serialize_metric(storage_group_alloc_success_);
+    serialize_metric(storage_group_alloc_failure_);
+    serialize_metric(storage_group_put_success_);
+    serialize_metric(storage_group_put_failure_);
+    serialize_metric(storage_group_get_success_);
+    serialize_metric(storage_group_get_failure_);
     serialize_metric(get_replica_list_by_regex_requests_);
     serialize_metric(get_replica_list_by_regex_failures_);
     serialize_metric(remove_requests_);
@@ -2637,6 +2685,14 @@ std::string MasterMetricManager::get_summary_string(
        << "rejected(freq/wm/cap)=" << promotion_rejected_frequency_.value()
        << "/" << promotion_rejected_watermark_.value() << "/"
        << promotion_rejected_cap_.value();
+
+    ss << " | StorageGroup(Alloc/Put/Get S/F): "
+       << storage_group_alloc_success_.value() << "/"
+       << storage_group_alloc_failure_.value() << " "
+       << storage_group_put_success_.value() << "/"
+       << storage_group_put_failure_.value() << " "
+       << storage_group_get_success_.value() << "/"
+       << storage_group_get_failure_.value();
 
     // Snapshot summary
     ss << " | Snapshots: "

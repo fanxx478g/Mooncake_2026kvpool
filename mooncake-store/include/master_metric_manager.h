@@ -155,6 +155,12 @@ class MasterMetricManager {
     void inc_get_replica_list_by_regex_failures(int64_t val = 1);
     void inc_get_replica_list_requests(int64_t val = 1);
     void inc_get_replica_list_failures(int64_t val = 1);
+    void inc_storage_group_alloc_success(int64_t val = 1);
+    void inc_storage_group_alloc_failure(int64_t val = 1);
+    void inc_storage_group_put_success(int64_t val = 1);
+    void inc_storage_group_put_failure(int64_t val = 1);
+    void inc_storage_group_get_success(int64_t val = 1);
+    void inc_storage_group_get_failure(int64_t val = 1);
     void inc_exist_key_requests(int64_t val = 1);
     void inc_exist_key_failures(int64_t val = 1);
     void inc_remove_requests(int64_t val = 1);
@@ -590,6 +596,12 @@ class MasterMetricManager {
     ylt::metric::counter_t put_revoke_failures_;
     ylt::metric::counter_t get_replica_list_requests_;
     ylt::metric::counter_t get_replica_list_failures_;
+    ylt::metric::counter_t storage_group_alloc_success_;
+    ylt::metric::counter_t storage_group_alloc_failure_;
+    ylt::metric::counter_t storage_group_put_success_;
+    ylt::metric::counter_t storage_group_put_failure_;
+    ylt::metric::counter_t storage_group_get_success_;
+    ylt::metric::counter_t storage_group_get_failure_;
     ylt::metric::counter_t get_replica_list_by_regex_requests_;
     ylt::metric::counter_t get_replica_list_by_regex_failures_;
     ylt::metric::counter_t exist_key_requests_;

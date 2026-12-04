@@ -819,6 +819,17 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
             << static_cast<int>(error_code);
     result_.emplace(error_code);
+    if (on_completed_) {
+        auto callback = std::move(on_completed_);
+        try {
+            callback(error_code);
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Transfer observation callback failed: "
+                         << e.what();
+        } catch (...) {
+            LOG(WARNING) << "Transfer observation callback failed";
+        }
+    }
 }
 
 void TransferEngineOperationState::wait_for_completion() {
@@ -941,11 +952,44 @@ TransferStrategy TransferFuture::strategy() const {
 // TransferSubmitter Implementation
 // ============================================================================
 
+namespace {
+
+bool AddObservedBytes(uint64_t& total, uint64_t bytes) {
+    if (bytes > std::numeric_limits<uint64_t>::max() - total) {
+        return false;
+    }
+    total += bytes;
+    return true;
+}
+
+std::optional<TransferObservationContext> MakeTransferObservation(
+    const std::string& remote_endpoint, const std::string& protocol,
+    TransferRequest::OpCode op_code, uint64_t transferred_bytes,
+    const std::string& local_endpoint,
+    std::chrono::steady_clock::time_point started_at) {
+    if (remote_endpoint.empty() || transferred_bytes == 0 ||
+        TransferSubmitter::isSameProcessEndpoint(remote_endpoint,
+                                                 local_endpoint)) {
+        return std::nullopt;
+    }
+    return TransferObservationContext{
+        .remote_endpoint = remote_endpoint,
+        .protocol = protocol,
+        .direction = op_code == TransferRequest::WRITE
+                         ? NetworkTransferDirection::WRITE
+                         : NetworkTransferDirection::READ,
+        .transferred_bytes = transferred_bytes,
+        .started_at = started_at};
+}
+
+}  // namespace
+
 TransferSubmitter::TransferSubmitter(TransferEngine& engine,
                                      std::shared_ptr<StorageBackend>& backend,
                                      const std::string& local_hostname,
                                      TransferMetric* transfer_metric,
-                                     int numa_socket_id)
+                                     int numa_socket_id,
+                                     TransferObservationCallback callback)
     : engine_(engine),
       local_endpoint_(engine.getLocalIpAndPort()),
       memcpy_pool_(std::make_unique<MemcpyWorkerPool>()),
@@ -954,7 +998,8 @@ TransferSubmitter::TransferSubmitter(TransferEngine& engine,
 #endif
       fileread_pool_(std::make_unique<FilereadWorkerPool>(backend)),
       local_hostname_(local_hostname),
-      transfer_metric_(transfer_metric) {
+      transfer_metric_(transfer_metric),
+      observation_callback_(std::move(callback)) {
     // Read MC_STORE_MEMCPY environment variable.
     // When not set, auto-detect based on transport type:
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
@@ -1049,6 +1094,7 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
     const std::vector<Replica::Descriptor>& replicas,
     std::vector<std::vector<Slice>>& all_slices,
     TransferRequest::OpCode op_code) {
+    const auto started_at = std::chrono::steady_clock::now();
     if (replicas.size() != all_slices.size()) {
         LOG(ERROR) << "Mismatched replicas and slice lists";
         return std::nullopt;
@@ -1095,6 +1141,9 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
             return std::nullopt;
         }
         for (const auto& slice : slices) {
+            if (slice.ptr == nullptr) {
+                continue;
+            }
             TransferRequest request;
             request.opcode = op_code;
             request.source = static_cast<char*>(slice.ptr);
@@ -1105,9 +1154,42 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
             offset += slice.size;
         }
     }
+    std::optional<TransferObservationContext> observation;
+    if (!use_local_memcpy && !replicas.empty()) {
+        const auto& first_handle =
+            replicas.front().get_memory_descriptor().buffer_descriptor;
+        bool one_remote_endpoint = true;
+        uint64_t transferred_bytes = 0;
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const auto& handle =
+                replicas[i].get_memory_descriptor().buffer_descriptor;
+            if (handle.transport_endpoint_ != first_handle.transport_endpoint_ ||
+                handle.protocol_ != first_handle.protocol_) {
+                one_remote_endpoint = false;
+                break;
+            }
+            for (const auto& slice : all_slices[i]) {
+                if (slice.ptr == nullptr) {
+                    continue;
+                }
+                if (!AddObservedBytes(transferred_bytes, slice.size)) {
+                    one_remote_endpoint = false;
+                    break;
+                }
+            }
+            if (!one_remote_endpoint) {
+                break;
+            }
+        }
+        if (one_remote_endpoint) {
+            observation = MakeTransferObservation(
+                first_handle.transport_endpoint_, first_handle.protocol_, op_code,
+                transferred_bytes, local_endpoint_, started_at);
+        }
+    }
     auto future = use_local_memcpy
                       ? submitMemcpyOperations(std::move(memcpy_operations))
-                      : submitTransfer(requests);
+                      : submitTransfer(requests, std::move(observation));
     // Update metrics on successful submission
     if (future.has_value()) {
         for (auto& slices : all_slices) {
@@ -1128,6 +1210,7 @@ TransferSubmitter::submit_batch_get_offload_object(
     const std::vector<std::string>& keys, const std::vector<uint64_t>& pointers,
     const std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
     OffloadBufferAccess buffer_access) {
+    const auto started_at = std::chrono::steady_clock::now();
     if (keys.size() != pointers.size()) {
         LOG(ERROR) << "Mismatched offload transfer argument counts";
         return std::nullopt;
@@ -1186,8 +1269,27 @@ TransferSubmitter::submit_batch_get_offload_object(
             offset += slice.size;
         }
     }
-    return use_local_memcpy ? submitMemcpyOperations(std::move(operations))
-                            : submitTransfer(requests);
+    if (use_local_memcpy) {
+        return submitMemcpyOperations(std::move(operations));
+    }
+
+    uint64_t transferred_bytes = 0;
+    bool valid_observation_size = true;
+    for (const auto& request : requests) {
+        valid_observation_size =
+            AddObservedBytes(transferred_bytes, request.length);
+        if (!valid_observation_size) {
+            break;
+        }
+    }
+    std::optional<TransferObservationContext> observation;
+    if (valid_observation_size) {
+        observation = MakeTransferObservation(
+            transfer_engine_addr, engine_.isTcpOnly() ? "tcp" : "rdma",
+            TransferRequest::READ, transferred_bytes, local_endpoint_,
+            started_at);
+    }
+    return submitTransfer(requests, std::move(observation));
 }
 
 void TransferSubmitter::appendMemcpyOperations(
@@ -1237,7 +1339,8 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
-    std::vector<TransferRequest>& requests) {
+    std::vector<TransferRequest>& requests,
+    std::optional<TransferObservationContext> observation) {
     // Allocate batch ID
     const size_t batch_size = requests.size();
     BatchID batch_id = engine_.allocateBatchID(batch_size);
@@ -1246,7 +1349,11 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         return std::nullopt;
     }
 
-    // Submit transfer
+    // Start immediately before TE submission; endpoint resolution and request
+    // construction are not payload transfer time.
+    if (observation) {
+        observation->started_at = std::chrono::steady_clock::now();
+    }
     Status s = engine_.submitTransfer(batch_id, requests);
     if (!s.ok()) {
         LOG(ERROR) << "Failed to submit all transfers, error code is "
@@ -1263,10 +1370,31 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         return std::nullopt;
     }
 
-    // Create state with transfer engine context - no polling thread
-    // needed
+    // Create state with transfer engine context - no polling thread needed.
+    std::function<void(ErrorCode)> on_completed;
+    if (observation.has_value() && observation_callback_) {
+        auto context = std::move(*observation);
+        auto callback = observation_callback_;
+        on_completed = [context = std::move(context),
+                        callback = std::move(callback)](ErrorCode result) {
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - context.started_at)
+                    .count();
+            NetworkTransferSample sample;
+            sample.remote_client_id = std::nullopt;
+            sample.remote_endpoint = context.remote_endpoint;
+            sample.protocol = context.protocol;
+            sample.direction = context.direction;
+            sample.transferred_bytes = context.transferred_bytes;
+            sample.duration_us =
+                static_cast<uint64_t>(std::max<int64_t>(1, elapsed));
+            sample.success = result == ErrorCode::OK;
+            callback(sample);
+        };
+    }
     auto state = std::make_shared<TransferEngineOperationState>(
-        engine_, batch_id, batch_size);
+        engine_, batch_id, batch_size, std::move(on_completed));
 
     return TransferFuture(state);
 }
@@ -1274,6 +1402,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
 std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code, uint64_t src_offset) {
+    const auto started_at = std::chrono::steady_clock::now();
     if (handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Transport endpoint is empty for handle with address "
                    << handle.buffer_address_;
@@ -1307,7 +1436,24 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
         offset += slice.size;
         requests.emplace_back(request);
     }
-    return submitTransfer(requests);
+    uint64_t transferred_bytes = 0;
+    bool valid_observation_size = true;
+    for (const auto& slice : slices) {
+        if (slice.ptr == nullptr) {
+            continue;
+        }
+        valid_observation_size = AddObservedBytes(transferred_bytes, slice.size);
+        if (!valid_observation_size) {
+            break;
+        }
+    }
+    std::optional<TransferObservationContext> observation;
+    if (valid_observation_size) {
+        observation = MakeTransferObservation(
+            handle.transport_endpoint_, handle.protocol_, op_code,
+            transferred_bytes, local_endpoint_, started_at);
+    }
+    return submitTransfer(requests, std::move(observation));
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(

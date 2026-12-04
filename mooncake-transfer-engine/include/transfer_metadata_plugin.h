@@ -52,7 +52,8 @@ struct HandShakePlugin {
     virtual int sendNotify(std::string ip_or_host_name, uint16_t rpc_port,
                            const Json::Value &local, Json::Value &peer) = 0;
     virtual int sendProbe(std::string ip_or_host_name, uint16_t rpc_port,
-                          const Json::Value &local, Json::Value &peer) = 0;
+                          const Json::Value &local, Json::Value &peer,
+                          uint64_t *rtt_us = nullptr) = 0;
 
     // Exchange metadata with remote peer.
     virtual int exchangeMetadata(std::string ip_or_host_name, uint16_t rpc_port,

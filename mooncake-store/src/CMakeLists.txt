@@ -14,6 +14,8 @@ set(MOONCAKE_STORE_SHARED_SOURCES
 
 set(MOONCAKE_STORE_MASTER_SOURCES
     allocation_strategy.cpp
+    storage_group.cpp
+    storage_group_allocation_strategy.cpp
     allocator.cpp
     master_service.cpp
     master_snapshot_manager.cpp

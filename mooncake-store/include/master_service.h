@@ -32,6 +32,7 @@
 #include "count_min_sketch.h"
 #include "deadline_scheduler.h"
 #include "master_metric_manager.h"
+#include "network_transfer_cost.h"
 #include "mutex.h"
 #include "segment.h"
 #include "local_ssd/manager.h"
@@ -69,6 +70,8 @@ class DfsGlobalAllocator;
 
 // Forward declarations
 class AllocationStrategy;
+class StorageGroupAllocationStrategy;
+class StorageGroupManager;
 class EvictionStrategy;
 class HaKvBackend;
 class HttpMetadataServer;
@@ -245,6 +248,18 @@ class MasterService {
      */
     auto ReMountSegment(const std::vector<Segment>& segments,
                         const UUID& client_id) -> tl::expected<void, ErrorCode>;
+
+    tl::expected<void, std::string> LoadStorageGroupsFromJsonFile(
+        const std::string& path);
+
+    auto ReportNetworkTransferSamples(
+        const UUID& reporter_client_id, uint64_t sequence,
+        const std::vector<NetworkTransferSample>& samples)
+        -> tl::expected<void, ErrorCode>;
+
+    void UpdateNetworkTransferCostForTesting(const UUID& src, const UUID& dst,
+                                             double bandwidth_bps,
+                                             double rtt_us);
 
     /**
      * @brief Re-mount NoF SSD segments, invoked when the client is the first
@@ -430,7 +445,9 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::REPLICA_IS_NOT_READY if not
      * ready
      */
-    auto GetReplicaList(const std::string& key, const TenantId& tenant_id)
+    auto GetReplicaList(
+        const std::string& key, const TenantId& tenant_id,
+        const std::optional<UUID>& requester_client_id = std::nullopt)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
 
     /**
@@ -446,8 +463,9 @@ class MasterService {
      * @brief Get replica lists for a batch of objects.
      */
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-    BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id);
+    BatchGetReplicaList(
+        const std::vector<std::string>& keys, const TenantId& tenant_id,
+        const std::optional<UUID>& requester_client_id = std::nullopt);
 
     /**
      * @brief Read-only batch replica list query for admin use.
@@ -993,6 +1011,19 @@ class MasterService {
 
     void UpdateClientHostId(const UUID& client_id, const std::string& host_id);
     std::string GetClientHostId(const UUID& client_id) const;
+    void LoadInitialNetworkMetrics();
+    void ApplyInitialNetworkMetrics();
+    void OnSegmentMountedLocked(const Segment& segment, const UUID& client_id);
+    void OnSegmentUnmountedLocked(const Segment& segment);
+    void RegisterEndpointOwner(const UUID& segment_id,
+                               const std::string& endpoint,
+                               const UUID& client_id);
+    void UnregisterEndpointOwner(const UUID& segment_id);
+    std::optional<UUID> ResolveClientByEndpoint(
+        const std::string& endpoint) const;
+    std::optional<size_t> SelectBestReplicaByTransferCost(
+        const std::vector<Replica::Descriptor>& replicas,
+        const UUID& requester_client_id, uint64_t data_size_bytes) const;
 
     void ClearInvalidHandles();
     // Caller owns snapshot_mutex_ (shared) while metadata is swept.
@@ -1046,6 +1077,7 @@ class MasterService {
 
         // RAII-style metric management
         ~ObjectMetadata() {
+            RecordStorageGroupCompletion(false);
             MasterMetricManager::instance().dec_key_count(1);
             if (soft_pin_timeout) {
                 MasterMetricManager::instance().dec_soft_pin_key_count(1);
@@ -1113,7 +1145,21 @@ class MasterService {
         const bool hard_pinned{false};  // immutable, set at creation
         bool memory_cache_total_accounted{false};
         bool disk_cache_total_accounted{false};
+        bool storage_group_placement{false};
+        bool storage_group_completion_recorded{false};
         TenantQuotaLedger quota_ledger;
+
+        void RecordStorageGroupCompletion(bool success) {
+            if (!storage_group_placement || storage_group_completion_recorded) {
+                return;
+            }
+            storage_group_completion_recorded = true;
+            if (success) {
+                MasterMetricManager::instance().inc_storage_group_put_success();
+            } else {
+                MasterMetricManager::instance().inc_storage_group_put_failure();
+            }
+        }
 
         struct DynamicReplicaRecord {
             std::chrono::system_clock::time_point created_at;
@@ -1895,6 +1941,7 @@ class MasterService {
     uint64_t CompletedMemoryQuotaCharge(const ObjectMetadata& metadata) const;
     uint64_t RequestedMemoryQuotaCharge(uint64_t value_length,
                                         const ReplicateConfig& config) const;
+    void ReleaseStorageGroupReplicas(std::vector<Replica>& replicas);
     TenantState& GetOrCreateTenantState(MetadataShard& shard,
                                         const TenantId& tenant_id);
     TenantQuotaHandle GetBoundTenantQuotaHandle(
@@ -2683,7 +2730,32 @@ class MasterService {
     NoFSegmentManager nof_segment_manager_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
+    const bool active_push_hijack_;
+    NetworkTransferCostTable network_transfer_cost_table_;
+    mutable std::shared_mutex storage_group_config_mutex_;
+    std::shared_ptr<StorageGroupManager> storage_group_manager_;
+    std::shared_ptr<StorageGroupAllocationStrategy>
+        storage_group_allocation_strategy_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
+    mutable std::mutex network_state_mutex_;
+    struct EndpointOwnerRegistration {
+        std::string endpoint;
+        UUID client_id;
+    };
+    std::unordered_map<UUID, EndpointOwnerRegistration, boost::hash<UUID>>
+        endpoint_registrations_;
+    std::unordered_map<
+        std::string, std::unordered_map<UUID, size_t, boost::hash<UUID>>>
+        client_counts_by_endpoint_;
+    std::unordered_map<UUID, uint64_t, boost::hash<UUID>>
+        last_network_report_sequence_;
+    struct InitialNetworkMetric {
+        std::string src_host_id;
+        std::string dst_host_id;
+        double effective_bandwidth_bps;
+        double rtt_us;
+    };
+    std::vector<InitialNetworkMetric> initial_network_metrics_;
 
     std::unique_ptr<SnapshotObjectStore> snapshot_object_store_;
     std::unique_ptr<ha::SnapshotCatalogStore> snapshot_catalog_store_;

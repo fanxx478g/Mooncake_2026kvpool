@@ -4,6 +4,7 @@
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>
 
+#include <algorithm>
 #include <csignal>
 #include <string>
 #include <vector>
@@ -38,6 +39,11 @@ struct RpcNameTraits<&WrappedMasterService::GetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::GetReplicaListForRequester> {
+    static constexpr const char* value = "GetReplicaListForRequester";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::CalcCacheStats> {
     static constexpr const char* value = "CalcCacheStats";
 };
@@ -45,6 +51,11 @@ struct RpcNameTraits<&WrappedMasterService::CalcCacheStats> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::BatchQueryIp> {
     static constexpr const char* value = "BatchQueryIp";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::ReportNetworkTransferSamples> {
+    static constexpr const char* value = "ReportNetworkTransferSamples";
 };
 
 template <>
@@ -60,6 +71,11 @@ struct RpcNameTraits<&WrappedMasterService::GetReplicaListByRegex> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaList> {
     static constexpr const char* value = "BatchGetReplicaList";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListForRequester> {
+    static constexpr const char* value = "BatchGetReplicaListForRequester";
 };
 
 template <>
@@ -367,6 +383,10 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
                     LOG(ERROR) << "RPC call timed out: " << result.error().msg;
                     co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
                 }
+                if (result.error().code ==
+                    coro_rpc::errc::function_not_registered) {
+                    co_return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+                }
                 LOG(ERROR) << "RPC call failed: " << result.error().msg;
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
@@ -412,7 +432,10 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                 const ErrorCode err_code =
                     (result.error().code == coro_rpc::errc::timed_out)
                         ? ErrorCode::RPC_TIMEOUT
-                        : ErrorCode::RPC_FAIL;
+                        : (result.error().code ==
+                           coro_rpc::errc::function_not_registered)
+                              ? ErrorCode::INVALID_VERSION
+                              : ErrorCode::RPC_FAIL;
                 LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
@@ -461,6 +484,7 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
         timer.LogResponse("error_code=", ErrorCode::INVALID_VERSION);
         return ErrorCode::INVALID_VERSION;
     }
+    requester_rpc_unsupported_.store(false, std::memory_order_relaxed);
     timer.LogResponse("error_code=", ErrorCode::OK);
     return ErrorCode::OK;
 }
@@ -509,6 +533,14 @@ MasterClient::BatchQueryIp(const std::vector<UUID>& client_ids) {
     return result;
 }
 
+tl::expected<void, ErrorCode> MasterClient::ReportNetworkTransferSamples(
+    uint64_t sequence, const std::vector<NetworkTransferSample>& samples) {
+    ScopedVLogTimer timer(1, "MasterClient::ReportNetworkTransferSamples");
+    timer.LogRequest("sequence=", sequence, ", samples=", samples.size());
+    return invoke_rpc<&WrappedMasterService::ReportNetworkTransferSamples,
+                      void>(client_id_, sequence, samples);
+}
+
 tl::expected<std::vector<std::string>, ErrorCode>
 MasterClient::BatchReplicaClear(const std::vector<std::string>& object_keys,
                                 const UUID& client_id,
@@ -555,6 +587,31 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     return result;
 }
 
+tl::expected<GetReplicaListResponse, ErrorCode>
+MasterClient::GetReplicaListForRequester(const std::string& object_key) {
+    return GetReplicaListForRequester(object_key, tenant_id_.value());
+}
+
+tl::expected<GetReplicaListResponse, ErrorCode>
+MasterClient::GetReplicaListForRequester(const std::string& object_key,
+                                         const std::string& tenant_id) {
+    if (requester_rpc_unsupported_.load(std::memory_order_relaxed)) {
+        return GetReplicaList(object_key, tenant_id);
+    }
+    ScopedVLogTimer timer(1, "MasterClient::GetReplicaListForRequester");
+    timer.LogRequest("object_key=", object_key, ", tenant_id=", tenant_id);
+    auto result =
+        invoke_rpc<&WrappedMasterService::GetReplicaListForRequester,
+                   GetReplicaListResponse>(object_key, tenant_id,
+                                           std::optional<UUID>(client_id_));
+    if (!result && result.error() == ErrorCode::INVALID_VERSION) {
+        requester_rpc_unsupported_.store(true, std::memory_order_relaxed);
+        return GetReplicaList(object_key, tenant_id);
+    }
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys) {
     return BatchGetReplicaList(object_keys, tenant_id_.value());
@@ -570,6 +627,38 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
                                    GetReplicaListResponse>(
         object_keys.size(), object_keys, tenant_id);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterClient::BatchGetReplicaListForRequester(
+    const std::vector<std::string>& object_keys) {
+    return BatchGetReplicaListForRequester(object_keys, tenant_id_.value());
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterClient::BatchGetReplicaListForRequester(
+    const std::vector<std::string>& object_keys,
+    const std::string& tenant_id) {
+    if (requester_rpc_unsupported_.load(std::memory_order_relaxed)) {
+        return BatchGetReplicaList(object_keys, tenant_id);
+    }
+    ScopedVLogTimer timer(1, "MasterClient::BatchGetReplicaListForRequester");
+    timer.LogRequest("keys_count=", object_keys.size(),
+                     ", tenant_id=", tenant_id);
+    auto result =
+        invoke_batch_rpc<
+            &WrappedMasterService::BatchGetReplicaListForRequester,
+            GetReplicaListResponse>(object_keys.size(), object_keys, tenant_id,
+                                    std::optional<UUID>(client_id_));
+    if (!result.empty() &&
+        std::all_of(result.begin(), result.end(), [](const auto& item) {
+            return !item && item.error() == ErrorCode::INVALID_VERSION;
+        })) {
+        requester_rpc_unsupported_.store(true, std::memory_order_relaxed);
+        return BatchGetReplicaList(object_keys, tenant_id);
+    }
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

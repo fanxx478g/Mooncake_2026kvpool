@@ -8,6 +8,7 @@
 #include <fstream>  // For std::ifstream
 #include <memory>   // For std::unique_ptr
 #include <string>
+#include <string_view>
 #include <thread>  // For std::thread
 #include <json/json.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -323,6 +324,10 @@ DEFINE_string(
     allocation_strategy, "random",
     "Allocation strategy for segments, random | free_ratio_first | cxl | "
     "ssd_free_ratio_first | local_first");
+DEFINE_string(storage_groups_config, "",
+              "JSON file defining storage groups by node IP");
+DEFINE_bool(active_push_hijack, false,
+            "Allocate one replica per storage group and route reads by cost");
 DEFINE_bool(enable_http_metadata_server, false,
             "Enable HTTP metadata server instead of etcd");
 DEFINE_int32(http_metadata_server_port, 8080,
@@ -631,6 +636,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetString("allocation_strategy",
                              &master_config.allocation_strategy,
                              FLAGS_allocation_strategy);
+    default_config.GetString("storage_groups_config",
+                             &master_config.storage_groups_config,
+                             FLAGS_storage_groups_config);
+    default_config.GetBool("active_push_hijack",
+                           &master_config.active_push_hijack,
+                           FLAGS_active_push_hijack);
     default_config.GetBool("enable_http_metadata_server",
                            &master_config.enable_http_metadata_server,
                            FLAGS_enable_http_metadata_server);
@@ -1143,6 +1154,21 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.allocation_strategy = FLAGS_allocation_strategy;
+    }
+    if ((google::GetCommandLineFlagInfo("storage_groups_config", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.storage_groups_config = FLAGS_storage_groups_config;
+    }
+    if ((google::GetCommandLineFlagInfo("active_push_hijack", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.active_push_hijack = FLAGS_active_push_hijack;
+    }
+    if (const char* enabled = std::getenv("MC_STORE_ACTIVE_PUSH_HIJACK")) {
+        master_config.active_push_hijack =
+            master_config.active_push_hijack || std::string_view(enabled) == "1" ||
+            std::string_view(enabled) == "true";
     }
     if ((google::GetCommandLineFlagInfo("enable_http_metadata_server", &info) &&
          !info.is_default) ||

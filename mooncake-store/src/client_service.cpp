@@ -8,6 +8,7 @@
 #include "segment.h"
 
 #include <csignal>
+#include <cctype>
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -65,6 +66,64 @@ std::optional<size_t> GetTransportRegistrationLimit(
 namespace {
 
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
+
+bool IsTruthyEnvironmentVariable(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr) {
+        return false;
+    }
+    std::string normalized(value);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    return normalized == "1" || normalized == "true" ||
+           normalized == "yes" || normalized == "on";
+}
+
+size_t GetNetworkWindowSize() {
+    constexpr size_t kDefaultWindowSize = 10;
+    constexpr size_t kMaxWindowSize = 1024;
+    const char* value = std::getenv("MC_STORE_NETWORK_WINDOW_SIZE");
+    if (value == nullptr) {
+        return kDefaultWindowSize;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const auto parsed = std::strtoull(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0 ||
+        parsed > kMaxWindowSize) {
+        LOG(WARNING) << "Invalid MC_STORE_NETWORK_WINDOW_SIZE=" << value
+                     << ", expected an integer in [1, " << kMaxWindowSize
+                     << "], using default " << kDefaultWindowSize;
+        return kDefaultWindowSize;
+    }
+    return static_cast<size_t>(parsed);
+}
+
+std::chrono::milliseconds GetNetworkRttProbeInterval() {
+    constexpr uint64_t kDefaultIntervalMs = 1000;
+    constexpr uint64_t kMaxIntervalMs = 60000;
+    const char* value =
+        std::getenv("MC_STORE_NETWORK_RTT_PROBE_INTERVAL_MS");
+    if (value == nullptr) {
+        return std::chrono::milliseconds(kDefaultIntervalMs);
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const auto parsed = std::strtoull(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0 ||
+        parsed > kMaxIntervalMs) {
+        LOG(WARNING) << "Invalid MC_STORE_NETWORK_RTT_PROBE_INTERVAL_MS="
+                     << value << ", expected an integer in [1, "
+                     << kMaxIntervalMs << "], using default "
+                     << kDefaultIntervalMs;
+        return std::chrono::milliseconds(kDefaultIntervalMs);
+    }
+    return std::chrono::milliseconds(parsed);
+}
 
 class ScopedObjectChecksumBuffer {
    public:
@@ -297,7 +356,11 @@ bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                    summary.allocated_nof_replicas >
                0;
     }
-    return summary.allocated_memory_replicas == config.replica_num &&
+    // The master validates the requested replica target. Storage-group writes
+    // may legitimately return a different MEMORY count than replica_num, so
+    // validate completion against the returned allocation rather than
+    // rejecting that list a second time here.
+    return summary.allocated_memory_replicas > 0 &&
            summary.allocated_nof_replicas == config.nof_replica_num &&
            summary.allocated_dfs_replicas == config.dfs_replica_num;
 }
@@ -421,6 +484,18 @@ Client::Client(const std::string& local_hostname,
       write_thread_pool_(2),
       task_thread_pool_(4) {
     LOG(INFO) << "client_id=" << client_id_;
+    network_metrics_reporting_enabled_ =
+        IsTruthyEnvironmentVariable("MC_STORE_NETWORK_METRICS_REPORTING");
+    if (network_metrics_reporting_enabled_) {
+        network_window_size_ = GetNetworkWindowSize();
+        network_rtt_probe_interval_ = GetNetworkRttProbeInterval();
+        network_sample_collector_ =
+            std::make_shared<NetworkSampleCollector>(network_window_size_);
+        LOG(INFO) << "Network cost metrics reporting enabled, window_size="
+                  << network_window_size_
+                  << ", rtt_probe_interval_ms="
+                  << network_rtt_probe_interval_.count();
+    }
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
     }
@@ -444,6 +519,8 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    StopNetworkProbe();
+
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -713,6 +790,7 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
     }
 
     current_master_view_ = target_view;
+    network_reporting_peer_supported_.store(true, std::memory_order_relaxed);
     last_ping_success_.store(true);
     return ErrorCode::OK;
 }
@@ -1006,20 +1084,115 @@ ErrorCode Client::InitTransferEngine(
 }
 
 void Client::InitTransferSubmitter() {
-    // Initialize TransferSubmitter after transfer engine is ready
-    // Keep using logical local_hostname for name-based behaviors; endpoint is
-    // used separately where needed.
+    // Initialize TransferSubmitter after transfer engine is ready. Completion
+    // callbacks never capture Client: an outstanding future may outlive it.
+    TransferObservationCallback observation_callback;
+    if (network_sample_collector_) {
+        std::weak_ptr<NetworkSampleCollector> weak_collector =
+            network_sample_collector_;
+        observation_callback = [weak_collector](
+                                   const NetworkTransferSample& sample) {
+            if (auto collector = weak_collector.lock()) {
+                collector->Record(sample);
+            }
+        };
+    }
 #ifdef USE_NOF
     int numa_socket_id =
         GetConfiguredNumaSocketId().value_or(GetCurrentNumaSocketId());
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
-        metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id);
+        metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
+        std::move(observation_callback));
 #else
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
-        metrics_ ? &metrics_->transfer_metric : nullptr);
+        metrics_ ? &metrics_->transfer_metric : nullptr, 0,
+        std::move(observation_callback));
 #endif
+}
+
+void Client::FlushNetworkTransferSamples() {
+    if (!network_sample_collector_ ||
+        !network_reporting_peer_supported_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    auto report = network_sample_collector_->PrepareReport();
+    if (!report) {
+        return;
+    }
+
+    auto result = master_client_.ReportNetworkTransferSamples(report->sequence,
+                                                              report->samples);
+    if (!result) {
+        if (result.error() == ErrorCode::INVALID_VERSION) {
+            network_reporting_peer_supported_.store(false,
+                                                    std::memory_order_relaxed);
+            LOG(WARNING) << "Master does not support network transfer samples; "
+                            "disabling reporting for this client";
+            return;
+        }
+        network_sample_collector_->RestoreDirty(*report);
+        LOG(WARNING) << "Failed to report network transfer samples: "
+                     << toString(result.error());
+        return;
+    }
+    VLOG(1) << "Reported " << report->samples.size()
+            << " network transfer metric(s), sequence=" << report->sequence;
+}
+
+void Client::StartNetworkProbe() {
+    if (!network_metrics_reporting_enabled_ || !transfer_engine_ ||
+        !network_sample_collector_ || network_probe_running_.exchange(true)) {
+        return;
+    }
+    network_probe_thread_ =
+        std::thread([this]() { NetworkProbeThreadMain(); });
+}
+
+void Client::StopNetworkProbe() {
+    network_probe_running_.store(false);
+    network_probe_cv_.notify_all();
+    if (network_probe_thread_.joinable()) {
+        network_probe_thread_.join();
+    }
+}
+
+void Client::NetworkProbeThreadMain() {
+    while (network_probe_running_.load()) {
+        ProbeKnownNetworkPeers();
+        std::unique_lock<std::mutex> lock(network_probe_wait_mutex_);
+        network_probe_cv_.wait_for(
+            lock, network_rtt_probe_interval_,
+            [this]() { return !network_probe_running_.load(); });
+    }
+}
+
+void Client::ProbeKnownNetworkPeers() {
+    auto collector = network_sample_collector_;
+    if (!collector || !transfer_engine_ ||
+        !network_reporting_peer_supported_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const auto targets = collector->SnapshotProbeTargets();
+    for (const auto& target : targets) {
+        if (!network_probe_running_.load()) {
+            return;
+        }
+        const SegmentHandle segment =
+            transfer_engine_->openSegment(target.endpoint);
+        if (segment == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
+            continue;
+        }
+
+        uint64_t rtt_us = 0;
+        const auto liveness =
+            transfer_engine_->probePeerAliveByID(segment, &rtt_us);
+        transfer_engine_->closeSegment(segment);
+        if (liveness == PeerLiveness::Alive && rtt_us != 0) {
+            collector->AddRttSample(target.endpoint, rtt_us);
+        }
+    }
 }
 
 std::optional<std::shared_ptr<Client>> Client::Create(
@@ -1127,6 +1300,10 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
 
     client->InitTransferSubmitter();
+    if (client->network_metrics_reporting_enabled_) {
+        client->StartNetworkProbe();
+        client->EnsureStorageControlPlaneStarted();
+    }
     // Initialize local hot cache
     err = client->InitLocalHotCache();
     if (err != ErrorCode::OK) {
@@ -1212,7 +1389,7 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaList(object_key);
+    auto result = master_client_.GetReplicaListForRequester(object_key);
     if (!result) {
         return tl::unexpected(result.error());
     }
@@ -1231,7 +1408,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    auto response = master_client_.BatchGetReplicaListForRequester(object_keys,
+                                                                   tenant_id);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -4800,6 +4978,7 @@ void Client::StorageHeartbeatThreadMain() {
         // Ping master
         auto ping_result = master_client_.Ping();
         if (ping_result) {
+            FlushNetworkTransferSamples();
             // Reset ping failure count
             ping_fail_count = 0;
             last_ping_success_.store(true);

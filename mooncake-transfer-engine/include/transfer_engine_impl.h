@@ -274,7 +274,7 @@ class TransferEngineImpl {
     int sendNotifyByName(std::string remote_agent,
                          TransferMetadata::NotifyDesc notify_msg);
 
-    int probePeerAliveByID(SegmentID target_id);
+    int probePeerAliveByID(SegmentID target_id, uint64_t* rtt_us = nullptr);
 
     Status getTransferStatus(BatchID batch_id, size_t task_id,
                              TransferStatus& status) {

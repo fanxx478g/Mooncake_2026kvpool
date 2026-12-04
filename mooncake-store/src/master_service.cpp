@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <shared_mutex>
@@ -28,6 +29,8 @@
 
 #include "http_metadata_server.h"
 #include "master_metric_manager.h"
+#include "storage_group.h"
+#include "storage_group_allocation_strategy.h"
 #include "common.h"
 #include "environ.h"
 #include "segment.h"
@@ -67,6 +70,20 @@ namespace mooncake {
 namespace {
 
 constexpr int kMaxTenantQuotaEvictionRetries = 2;
+
+struct InitialNetworkMetricJson {
+    std::string src_host_id;
+    std::string dst_host_id;
+    double effective_bandwidth_bps{0.0};
+    double rtt_us{0.0};
+    YLT_REFL(InitialNetworkMetricJson, src_host_id, dst_host_id,
+             effective_bandwidth_bps, rtt_us);
+};
+
+struct InitialNetworkMetricsJson {
+    std::vector<InitialNetworkMetricJson> links;
+    YLT_REFL(InitialNetworkMetricsJson, links);
+};
 
 // Per-cycle offload cap as a fraction of `offloading_queue_limit_`. Used only
 // when offload-on-evict mode is active. Defers memory eviction for at most
@@ -126,6 +143,7 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
 // transfer stage (all allocated replicas must complete or the put is
 // revoked), not at the allocation stage for memory-only configs.
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
+                                  size_t expected_memory_replicas,
                                   size_t allocated_memory_replicas,
                                   size_t allocated_nof_replicas) {
     if (config.nof_replica_num == 0 && config.dfs_replica_num == 0) {
@@ -135,7 +153,7 @@ bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
         ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
         return allocated_memory_replicas + allocated_nof_replicas > 0;
     }
-    return allocated_memory_replicas == config.replica_num &&
+    return allocated_memory_replicas == expected_memory_replicas &&
            allocated_nof_replicas == config.nof_replica_num;
 }
 
@@ -217,6 +235,15 @@ MasterService::MasterService(const MasterServiceConfig& config)
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
                                     : config.allocation_strategy_type),
+      active_push_hijack_(config.active_push_hijack),
+      storage_group_manager_(std::make_shared<StorageGroupManager>()),
+      storage_group_allocation_strategy_(
+          active_push_hijack_
+              ? std::make_shared<StorageGroupAllocationStrategy>(
+                    storage_group_manager_, network_transfer_cost_table_,
+                    CreateAllocationStrategy(allocation_strategy_type_,
+                                             local_ssd_manager_))
+              : nullptr),
       allocation_strategy_(CreateAllocationStrategy(allocation_strategy_type_,
                                                     local_ssd_manager_)),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
@@ -235,6 +262,24 @@ MasterService::MasterService(const MasterServiceConfig& config)
                    << default_kv_soft_pin_ttl_
                    << ", max=" << max_kv_soft_pin_ttl_;
         throw std::invalid_argument("Invalid soft-pin TTL configuration");
+    }
+    if (active_push_hijack_ && config.enable_cxl) {
+        throw std::invalid_argument(
+            "active_push_hijack cannot be combined with CXL allocation");
+    }
+    const char* directional = std::getenv("MC_STORE_NETWORK_DIRECTIONAL_BANDWIDTH");
+    network_transfer_cost_table_.SetDirectionalBandwidth(
+        directional == nullptr || std::string_view(directional) != "0");
+    LoadInitialNetworkMetrics();
+    if (!config.storage_groups_config.empty()) {
+        auto loaded =
+            LoadStorageGroupsFromJsonFile(config.storage_groups_config);
+        if (!loaded) {
+            throw std::invalid_argument(loaded.error());
+        }
+    } else if (active_push_hijack_) {
+        LOG(WARNING) << "active_push_hijack is enabled without a storage-group "
+                        "configuration; using the configured fallback strategy";
     }
 
     // Initialize HTTP metadata key prefix (read env var once at startup)
@@ -912,6 +957,9 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         } else if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
+        if (mount_result == ErrorCode::OK) {
+            OnSegmentMountedLocked(segment, client_id);
+        }
     }
 
     if (enable_oplog_ && ordered_oplog_writer_) {
@@ -955,6 +1003,7 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
     } else if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
+    RegisterEndpointOwner(segment.id, segment.te_endpoint, client_id);
     return {};
 #endif
 }
@@ -1232,6 +1281,11 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 segment_manager_.getSegmentAccess();
             allocators_replaced =
                 segment_access.ReplaceAllocators(allocator_replacements);
+            if (allocators_replaced) {
+                for (const auto& restore : restores) {
+                    OnSegmentMountedLocked(restore.segment, client_id);
+                }
+            }
         }
         if (!allocators_replaced) {
             return fail_remount(ErrorCode::INTERNAL_ERROR);
@@ -1266,6 +1320,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         MasterMetricManager::instance().inc_active_clients();
     }
 
+    ApplyInitialNetworkMetrics();
     if (enable_oplog_ && ordered_oplog_writer_) {
         for (const auto& seg : segments) {
             SegmentMountOp op;
@@ -1300,8 +1355,264 @@ auto MasterService::ReMountNoFSegment(const std::vector<NoFSegment>& segments,
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
+    for (const auto& segment : segments) {
+        RegisterEndpointOwner(segment.id, segment.te_endpoint, client_id);
+    }
     return {};
 #endif
+}
+
+tl::expected<void, std::string> MasterService::LoadStorageGroupsFromJsonFile(
+    const std::string& path) {
+    std::unique_lock<std::shared_mutex> config_lock(storage_group_config_mutex_);
+    const auto error = ReadStorageGroupsFromJsonFile(
+        path, *storage_group_manager_, segment_manager_);
+    if (error) {
+        return tl::make_unexpected(*error);
+    }
+    LOG(INFO) << "Loaded " << storage_group_manager_->storageGroupNum()
+              << " storage group(s) from " << path;
+    return {};
+}
+
+void MasterService::LoadInitialNetworkMetrics() {
+    const char* path = std::getenv("MC_STORE_NETWORK_INITIAL_METRICS_PATH");
+    if (path == nullptr || path[0] == '\0') {
+        return;
+    }
+    std::ifstream input(path);
+    if (!input) {
+        LOG(WARNING) << "Cannot open initial network metrics file: " << path;
+        return;
+    }
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    InitialNetworkMetricsJson parsed;
+    try {
+        struct_json::from_json(parsed, contents.str());
+    } catch (const std::exception& error) {
+        LOG(WARNING) << "Invalid initial network metrics file " << path << ": "
+                     << error.what();
+        return;
+    }
+    initial_network_metrics_.clear();
+    for (const auto& metric : parsed.links) {
+        if (metric.src_host_id.empty() || metric.dst_host_id.empty() ||
+            metric.src_host_id == metric.dst_host_id ||
+            !std::isfinite(metric.effective_bandwidth_bps) ||
+            metric.effective_bandwidth_bps <= 0.0 ||
+            !std::isfinite(metric.rtt_us) || metric.rtt_us <= 0.0) {
+            LOG(WARNING) << "Ignoring invalid initial network metric";
+            continue;
+        }
+        initial_network_metrics_.push_back(
+            {metric.src_host_id, metric.dst_host_id,
+             metric.effective_bandwidth_bps, metric.rtt_us});
+    }
+    LOG(INFO) << "Loaded " << initial_network_metrics_.size()
+              << " initial network metric(s) from " << path;
+    ApplyInitialNetworkMetrics();
+}
+
+void MasterService::ApplyInitialNetworkMetrics() {
+    std::unordered_map<std::string, UUID> client_by_host;
+    std::unordered_set<std::string> ambiguous_hosts;
+    {
+        std::shared_lock<std::shared_mutex> lock(client_mutex_);
+        for (const auto& [client_id, host_id] : client_host_id_) {
+            const auto [it, inserted] =
+                client_by_host.emplace(host_id, client_id);
+            if (!inserted && it->second != client_id) {
+                ambiguous_hosts.insert(host_id);
+            }
+        }
+    }
+    for (const auto& metric : initial_network_metrics_) {
+        const auto src = client_by_host.find(metric.src_host_id);
+        const auto dst = client_by_host.find(metric.dst_host_id);
+        if (src == client_by_host.end() || dst == client_by_host.end() ||
+            ambiguous_hosts.contains(metric.src_host_id) ||
+            ambiguous_hosts.contains(metric.dst_host_id)) {
+            continue;
+        }
+        network_transfer_cost_table_.Seed(
+            src->second, dst->second, metric.effective_bandwidth_bps,
+            metric.rtt_us);
+    }
+}
+
+void MasterService::OnSegmentMountedLocked(const Segment& segment,
+                                           const UUID& client_id) {
+    if (storage_group_manager_) {
+        storage_group_manager_->AddMountedSegment(segment);
+    }
+    RegisterEndpointOwner(segment.id, segment.te_endpoint, client_id);
+}
+
+void MasterService::OnSegmentUnmountedLocked(const Segment& segment) {
+    if (storage_group_manager_) {
+        storage_group_manager_->RemoveMountedSegment(segment.name);
+    }
+    UnregisterEndpointOwner(segment.id);
+}
+
+void MasterService::RegisterEndpointOwner(const UUID& segment_id,
+                                          const std::string& endpoint,
+                                          const UUID& client_id) {
+    std::lock_guard<std::mutex> lock(network_state_mutex_);
+    const auto existing = endpoint_registrations_.find(segment_id);
+    if (existing != endpoint_registrations_.end()) {
+        if (existing->second.endpoint == endpoint &&
+            existing->second.client_id == client_id) {
+            return;
+        }
+        // A changed registration replaces the old reference atomically under
+        // network_state_mutex_.
+        auto& owners = client_counts_by_endpoint_[existing->second.endpoint];
+        const auto owner = owners.find(existing->second.client_id);
+        if (owner != owners.end() && --owner->second == 0) {
+            owners.erase(owner);
+        }
+        if (owners.empty()) {
+            client_counts_by_endpoint_.erase(existing->second.endpoint);
+        }
+        existing->second = {endpoint, client_id};
+    } else {
+        endpoint_registrations_.emplace(segment_id,
+                                        EndpointOwnerRegistration{endpoint,
+                                                                  client_id});
+    }
+    ++client_counts_by_endpoint_[endpoint][client_id];
+}
+
+void MasterService::UnregisterEndpointOwner(const UUID& segment_id) {
+    std::lock_guard<std::mutex> lock(network_state_mutex_);
+    const auto registration = endpoint_registrations_.find(segment_id);
+    if (registration == endpoint_registrations_.end()) {
+        return;
+    }
+    const auto endpoint_it =
+        client_counts_by_endpoint_.find(registration->second.endpoint);
+    if (endpoint_it != client_counts_by_endpoint_.end()) {
+        const auto owner =
+            endpoint_it->second.find(registration->second.client_id);
+        if (owner != endpoint_it->second.end() && --owner->second == 0) {
+            endpoint_it->second.erase(owner);
+        }
+        if (endpoint_it->second.empty()) {
+            client_counts_by_endpoint_.erase(endpoint_it);
+        }
+    }
+    endpoint_registrations_.erase(registration);
+}
+
+std::optional<UUID> MasterService::ResolveClientByEndpoint(
+    const std::string& endpoint) const {
+    std::lock_guard<std::mutex> lock(network_state_mutex_);
+    const auto it = client_counts_by_endpoint_.find(endpoint);
+    if (it == client_counts_by_endpoint_.end() || it->second.size() != 1) {
+        return std::nullopt;
+    }
+    return it->second.begin()->first;
+}
+
+auto MasterService::ReportNetworkTransferSamples(
+    const UUID& reporter_client_id, uint64_t sequence,
+    const std::vector<NetworkTransferSample>& samples)
+    -> tl::expected<void, ErrorCode> {
+    constexpr size_t kMaxSamplesPerReport = 1024;
+    if (sequence == 0 || samples.size() > kMaxSamplesPerReport) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(client_mutex_);
+        if (!ok_client_.contains(reporter_client_id)) {
+            return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(network_state_mutex_);
+        const auto it = last_network_report_sequence_.find(reporter_client_id);
+        if (it != last_network_report_sequence_.end() &&
+            sequence <= it->second) {
+            return {};
+        }
+        last_network_report_sequence_[reporter_client_id] = sequence;
+    }
+    for (const auto& sample : samples) {
+        if (!sample.success || sample.transferred_bytes == 0 ||
+            sample.duration_us == 0 || sample.bandwidth_sample_count == 0 ||
+            sample.rtt_sample_count == 0 ||
+            !std::isfinite(sample.effective_bandwidth_bps) ||
+            sample.effective_bandwidth_bps <= 0.0 ||
+            !std::isfinite(sample.rtt_us) || sample.rtt_us <= 0.0) {
+            continue;
+        }
+        const auto endpoint_owner = ResolveClientByEndpoint(sample.remote_endpoint);
+        if (!endpoint_owner ||
+            (sample.remote_client_id &&
+             *sample.remote_client_id != *endpoint_owner)) {
+            VLOG(1) << "Ignoring network sample with unresolved or mismatched "
+                    << "remote endpoint=" << sample.remote_endpoint;
+            continue;
+        }
+        {
+            std::shared_lock<std::shared_mutex> lock(client_mutex_);
+            if (*endpoint_owner != reporter_client_id &&
+                !ok_client_.contains(*endpoint_owner)) {
+                continue;
+            }
+        }
+        const UUID& src = sample.direction == NetworkTransferDirection::WRITE
+                              ? reporter_client_id
+                              : *endpoint_owner;
+        const UUID& dst = sample.direction == NetworkTransferDirection::WRITE
+                              ? *endpoint_owner
+                              : reporter_client_id;
+        network_transfer_cost_table_.Update(
+            src, dst, sample.effective_bandwidth_bps, sample.rtt_us);
+    }
+    return {};
+}
+
+void MasterService::UpdateNetworkTransferCostForTesting(
+    const UUID& src, const UUID& dst, double bandwidth_bps, double rtt_us) {
+    if (!network_transfer_cost_table_.Update(src, dst, bandwidth_bps, rtt_us)) {
+        throw std::invalid_argument("invalid network transfer cost");
+    }
+}
+
+std::optional<size_t> MasterService::SelectBestReplicaByTransferCost(
+    const std::vector<Replica::Descriptor>& replicas,
+    const UUID& requester_client_id, uint64_t data_size_bytes) const {
+    std::optional<size_t> best;
+    double best_cost = std::numeric_limits<double>::max();
+    for (size_t index = 0; index < replicas.size(); ++index) {
+        const auto& replica = replicas[index];
+        std::optional<UUID> owner;
+        if (replica.is_local_disk_replica()) {
+            owner = replica.get_local_disk_descriptor().client_id;
+        } else if (replica.is_memory_replica()) {
+            owner = ResolveClientByEndpoint(
+                replica.get_memory_descriptor()
+                    .buffer_descriptor.transport_endpoint_);
+        } else if (replica.is_nof_replica()) {
+            owner = ResolveClientByEndpoint(
+                replica.get_nof_descriptor().buffer_descriptor.transport_endpoint_);
+        }
+        if (!owner) {
+            continue;
+        }
+        // READ samples and the requested operation both describe payload flow
+        // from the replica owner to the requester.
+        const auto cost = network_transfer_cost_table_.EstimateCostUs(
+            *owner, requester_client_id, data_size_bytes);
+        if (cost && *cost < best_cost) {
+            best = index;
+            best_cost = *cost;
+        }
+    }
+    return best;
 }
 
 void MasterService::UpdateClientHostId(const UUID& client_id,
@@ -1317,11 +1628,14 @@ void MasterService::UpdateClientHostId(const UUID& client_id,
         }
     }
 
-    std::unique_lock<std::shared_mutex> lock(client_mutex_);
-    auto it = client_host_id_.find(client_id);
-    if (it == client_host_id_.end() || it->second != host_id) {
-        client_host_id_[client_id] = host_id;
+    {
+        std::unique_lock<std::shared_mutex> lock(client_mutex_);
+        auto it = client_host_id_.find(client_id);
+        if (it == client_host_id_.end() || it->second != host_id) {
+            client_host_id_[client_id] = host_id;
+        }
     }
+    ApplyInitialNetworkMetrics();
 }
 
 std::string MasterService::GetClientHostId(const UUID& client_id) const {
@@ -1460,6 +1774,27 @@ uint64_t MasterService::RequestedMemoryQuotaCharge(
         return std::numeric_limits<uint64_t>::max();
     }
     return static_cast<uint64_t>(charge);
+}
+
+void MasterService::ReleaseStorageGroupReplicas(
+    std::vector<Replica>& replicas) {
+    if (!storage_group_allocation_strategy_) {
+        replicas.clear();
+        return;
+    }
+    std::set<std::string> released_segments;
+    for (const auto& replica : replicas) {
+        if (!replica.is_memory_replica()) {
+            continue;
+        }
+        for (const auto& name : replica.get_segment_names()) {
+            if (name) {
+                released_segments.insert(*name);
+            }
+        }
+    }
+    replicas.clear();
+    storage_group_allocation_strategy_->ReAddCandidates(released_segments);
 }
 
 uint64_t MasterService::GetTenantQuotaAllocatableCapacityBytes() {
@@ -2669,6 +3004,10 @@ auto MasterService::UnmountSegment(const UUID& segment_id,
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
+        Segment removed;
+        removed.name = segment_name;
+        removed.te_endpoint = te_endpoint;
+        OnSegmentUnmountedLocked(removed);
     }
 
     if (enable_oplog_ && ordered_oplog_writer_ && !te_endpoint.empty()) {
@@ -2696,9 +3035,11 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
         return tl::make_unexpected(err);
     }
     bool owned = false;
+    Segment unmounting;
     for (auto& seg : client_segments) {
         if (seg.id == segment_id) {
             owned = true;
+            unmounting = seg;
             break;
         }
     }
@@ -2713,6 +3054,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
+    OnSegmentUnmountedLocked(unmounting);
 
     auto expire_time = std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(grace_period_ms);
@@ -2729,6 +3071,15 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
     size_t metrics_dec_capacity = 0;  // to update the metrics
+    std::string te_endpoint;
+    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
+    nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    for (const auto& mounted : mounted_segments) {
+        if (mounted.segment.id == segment_id) {
+            te_endpoint = mounted.segment.te_endpoint;
+            break;
+        }
+    }
 
     std::shared_lock<std::shared_mutex> client_lock(client_mutex_);
     std::shared_lock<std::shared_mutex> shared_lock(snapshot_mutex_);
@@ -2762,6 +3113,7 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
+    UnregisterEndpointOwner(segment_id);
     {
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(segment_id);
@@ -3623,8 +3975,9 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
     return results;
 }
 
-auto MasterService::GetReplicaList(const std::string& key,
-                                   const TenantId& tenant_id)
+auto MasterService::GetReplicaList(
+    const std::string& key, const TenantId& tenant_id,
+    const std::optional<UUID>& requester_client_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(snapshot_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -3665,6 +4018,23 @@ auto MasterService::GetReplicaList(const std::string& key,
             }
             LOG(WARNING) << "key=" << key << ", error=replica_not_ready";
             return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+        }
+
+        if (active_push_hijack_ && requester_client_id) {
+            const auto best = SelectBestReplicaByTransferCost(
+                replica_list, *requester_client_id, metadata.size);
+            if (best) {
+                MasterMetricManager::instance()
+                    .inc_storage_group_get_success();
+                if (*best != 0) {
+                    std::rotate(replica_list.begin(),
+                                replica_list.begin() + *best,
+                                replica_list.begin() + *best + 1);
+                }
+            } else {
+                MasterMetricManager::instance()
+                    .inc_storage_group_get_failure();
+            }
         }
 
         // TODO: NoF SSD support (ranhaojia)
@@ -3763,8 +4133,9 @@ auto MasterService::GetReplicaListForAdmin(const std::string& key,
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
-                                   const TenantId& tenant_id) {
+MasterService::BatchGetReplicaList(
+    const std::vector<std::string>& keys, const TenantId& tenant_id,
+    const std::optional<UUID>& requester_client_id) {
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -3857,6 +4228,23 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                     results[original_idx] =
                         tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                     continue;
+                }
+
+                if (active_push_hijack_ && requester_client_id) {
+                    const auto best = SelectBestReplicaByTransferCost(
+                        replica_list, *requester_client_id, metadata.size);
+                    if (best) {
+                        MasterMetricManager::instance()
+                            .inc_storage_group_get_success();
+                        if (*best != 0) {
+                            std::rotate(replica_list.begin(),
+                                        replica_list.begin() + *best,
+                                        replica_list.begin() + *best + 1);
+                        }
+                    } else {
+                        MasterMetricManager::instance()
+                            .inc_storage_group_get_failure();
+                    }
                 }
 
                 if (replica_list[0].is_memory_replica()) {
@@ -4040,8 +4428,24 @@ auto MasterService::AllocateAndInsertMetadata(
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
 
+    std::optional<std::shared_lock<std::shared_mutex>> storage_group_config_lock;
+    if (active_push_hijack_) {
+        storage_group_config_lock.emplace(storage_group_config_mutex_);
+    }
+    ReplicateConfig allocation_config = config;
+    bool storage_group_allocation = false;
+    if (active_push_hijack_ && storage_group_manager_ &&
+        config.replica_num > 0) {
+        auto topology_access = segment_manager_.getAllocatorAccess();
+        if (storage_group_manager_->storageGroupNum() > 0) {
+            storage_group_allocation = true;
+            allocation_config.replica_num =
+                storage_group_manager_->storageGroupNum();
+        }
+    }
+    const size_t memory_replica_target = allocation_config.replica_num;
     const uint64_t pending_quota_charge =
-        RequestedMemoryQuotaCharge(value_length, config);
+        RequestedMemoryQuotaCharge(value_length, allocation_config);
     auto quota_result =
         ChargeTenantQuota(GetBoundTenantQuotaHandle(tenant_state),
                           pending_quota_charge, &quota_deficit_bytes);
@@ -4063,7 +4467,7 @@ auto MasterService::AllocateAndInsertMetadata(
             segment_manager_.getAllocatorAccess();
         const auto& allocator_manager = allocator_access.getAllocatorManager();
         has_enough_memory_segments =
-            allocator_manager.getNames().size() >= config.replica_num;
+            allocator_manager.getNames().size() >= memory_replica_target;
 
         std::vector<std::string> preferred_segments;
         auto append_preferred_segment = [&preferred_segments](
@@ -4095,11 +4499,18 @@ auto MasterService::AllocateAndInsertMetadata(
             }
         }
 
-        auto allocation_result = allocation_strategy_->Allocate(
-            allocator_access, value_length, config.replica_num,
+        auto& memory_strategy = active_push_hijack_
+                                    ? *storage_group_allocation_strategy_
+                                    : *allocation_strategy_;
+        auto allocation_result = memory_strategy.Allocate(
+            allocator_access, value_length, memory_replica_target,
             preferred_segments, std::set<std::string>(), ReplicaType::MEMORY);
 
         if (!allocation_result.has_value()) {
+            if (storage_group_allocation) {
+                MasterMetricManager::instance()
+                    .inc_storage_group_alloc_failure();
+            }
             VLOG(1) << "Failed to allocate replicas for key=" << key
                     << ", error: " << allocation_result.error();
             if (allocation_result.error() == ErrorCode::INVALID_PARAMS) {
@@ -4115,6 +4526,10 @@ auto MasterService::AllocateAndInsertMetadata(
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
         } else {
+            if (storage_group_allocation) {
+                MasterMetricManager::instance()
+                    .inc_storage_group_alloc_success();
+            }
             allocated_memory_replicas = allocation_result->size();
             replicas = std::move(allocation_result.value());
         }
@@ -4156,15 +4571,16 @@ auto MasterService::AllocateAndInsertMetadata(
     }
 #endif
 
-    if (!HasExpectedReplicaAllocation(config, allocated_memory_replicas,
+    if (!HasExpectedReplicaAllocation(config, memory_replica_target,
+                                      allocated_memory_replicas,
                                       allocated_nof_replicas)) {
-        if ((config.replica_num > 0 &&
-             allocated_memory_replicas != config.replica_num) ||
+        if ((memory_replica_target > 0 &&
+             allocated_memory_replicas != memory_replica_target) ||
             (config.nof_replica_num > 0 &&
              allocated_nof_replicas != config.nof_replica_num)) {
             MasterMetricManager::instance().inc_put_start_alloc_failures();
-            if (config.replica_num > 0 &&
-                allocated_memory_replicas != config.replica_num &&
+            if (memory_replica_target > 0 &&
+                allocated_memory_replicas != memory_replica_target &&
                 has_enough_memory_segments) {
                 need_mem_eviction_ = true;
             }
@@ -4174,7 +4590,8 @@ auto MasterService::AllocateAndInsertMetadata(
             }
         }
         VLOG(1) << "Failed to satisfy replica allocation requirement for key="
-                << key << ", requested_memory_replicas=" << config.replica_num
+                << key << ", requested_memory_replicas="
+                << memory_replica_target
                 << ", allocated_memory_replicas=" << allocated_memory_replicas
                 << ", requested_nof_replicas=" << config.nof_replica_num
                 << ", allocated_nof_replicas=" << allocated_nof_replicas;
@@ -4186,11 +4603,12 @@ auto MasterService::AllocateAndInsertMetadata(
     // replicas than requested (see HasExpectedReplicaAllocation). Surface
     // the degradation so callers and operators can detect the reduced
     // redundancy instead of failing silently.
-    if (allocated_memory_replicas < config.replica_num ||
+    if (allocated_memory_replicas < memory_replica_target ||
         allocated_nof_replicas < config.nof_replica_num) {
         MasterMetricManager::instance().inc_put_start_partial_allocations();
         LOG(WARNING) << "key=" << key << ", action=put_start_partial_allocation"
-                     << ", requested_memory_replicas=" << config.replica_num
+                     << ", requested_memory_replicas="
+                     << memory_replica_target
                      << ", allocated_memory_replicas="
                      << allocated_memory_replicas
                      << ", requested_nof_replicas=" << config.nof_replica_num
@@ -4265,6 +4683,7 @@ auto MasterService::AllocateAndInsertMetadata(
         refund_pending_quota();
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
+    it->second.storage_group_placement = storage_group_allocation;
     if (enable_multi_tenants_) {
         auto adopt_result = it->second.quota_ledger.AdoptPendingCharge(
             GetBoundTenantQuotaHandle(tenant_state), pending_quota_charge);
@@ -4562,6 +4981,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
         }
         if (has_target_replica && all_target_replicas_complete) {
+            if (metadata.AllReplicas(&Replica::fn_is_completed)) {
+                metadata.RecordStorageGroupCompletion(true);
+            }
             return {};
         }
         LOG(ERROR) << "key=" << key << ", error=no_primary_write_in_progress";
@@ -4646,6 +5068,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(0);
     PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
+    if (!accessor.InProcessing()) {
+        metadata.RecordStorageGroupCompletion(true);
+    }
 
     if (enable_oplog_ && ordered_oplog_writer_) {
         std::string payload = SerializeMetadataForOpLog(metadata);
@@ -4862,6 +5287,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        metadata.RecordStorageGroupCompletion(false);
         return {};
     }
 
@@ -4880,6 +5306,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         }
     }
     if (!metadata.IsValid()) {
+        metadata.RecordStorageGroupCompletion(false);
         accessor.Erase();
         return {};
     }
@@ -4895,6 +5322,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         accessor.InProcessing()) {
         accessor.EraseFromProcessing();
     }
+    metadata.RecordStorageGroupCompletion(false);
 
     return {};
 }
@@ -5140,6 +5568,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // PutStart (which only preempts after a timeout), UpsertStart
                 // preempts immediately.
                 if (tenant_state.processing_keys.count(key) > 0) {
+                    metadata.RecordStorageGroupCompletion(false);
                     auto processing_replicas =
                         metadata.PopReplicas(&Replica::fn_is_processing);
                     metadata.ClearPendingSoftPinAction();
@@ -5221,12 +5650,21 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         metadata.CountReplicas(&Replica::fn_is_dfs_replica);
                     if (config.dfs_replica_num > 0 ||
                         existing_dfs_replicas > 0) {
+                        size_t expected_memory_replicas = config.replica_num;
+                        if (active_push_hijack_ && config.replica_num > 0) {
+                            std::shared_lock<std::shared_mutex> config_lock(
+                                storage_group_config_mutex_);
+                            if (storage_group_manager_->storageGroupNum() > 0) {
+                                expected_memory_replicas =
+                                    storage_group_manager_->storageGroupNum();
+                            }
+                        }
                         const size_t existing_memory_replicas =
                             metadata.CountReplicas(
                                 &Replica::fn_is_memory_replica);
                         const size_t existing_nof_replicas =
                             metadata.CountReplicas(&Replica::fn_is_nof_replica);
-                        if (existing_memory_replicas != config.replica_num ||
+                        if (existing_memory_replicas != expected_memory_replicas ||
                             existing_nof_replicas != config.nof_replica_num ||
                             existing_dfs_replicas != config.dfs_replica_num) {
                             LOG(ERROR)
@@ -5234,7 +5672,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 << ", error=dfs_upsert_topology_mismatch"
                                 << ", existing_memory="
                                 << existing_memory_replicas
-                                << ", requested_memory=" << config.replica_num
+                                << ", requested_memory="
+                                << expected_memory_replicas
                                 << ", existing_nof=" << existing_nof_replicas
                                 << ", requested_nof=" << config.nof_replica_num
                                 << ", existing_dfs=" << existing_dfs_replicas
@@ -5244,8 +5683,12 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         }
                     }
 
+                    if (tenant_state.processing_keys.contains(key)) {
+                        metadata.RecordStorageGroupCompletion(false);
+                    }
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    metadata.storage_group_completion_recorded = false;
 
                     // Mark COMPLETE → PROCESSING so readers won't see stale
                     // data mid-transfer.  The key becomes unreadable until
@@ -9667,6 +10110,7 @@ tl::expected<void, SerializationError> MasterService::ApplySnapshotState(
     soft_pin_deadline_index_.Clear();
 
     // Rebuild total capacity metrics
+    std::vector<std::pair<UUID, std::string>> restored_hosts;
     {
         MasterMetricManager::instance().reset_total_mem_capacity();
         for (auto& segment_name : segment_names) {
@@ -9688,8 +10132,20 @@ tl::expected<void, SerializationError> MasterService::ApplySnapshotState(
         auto err = segment_access.GetAllSegments(all_segments);
 
         if (err == ErrorCode::OK) {
+            if (storage_group_manager_) {
+                storage_group_manager_->ClearMountedSegments();
+            }
+            {
+                std::lock_guard<std::mutex> lock(network_state_mutex_);
+                endpoint_registrations_.clear();
+                client_counts_by_endpoint_.clear();
+            }
             int64_t total_size = 0;
             for (const auto& [segment, client_id] : all_segments) {
+                OnSegmentMountedLocked(segment, client_id);
+                if (!segment.host_id.empty()) {
+                    restored_hosts.emplace_back(client_id, segment.host_id);
+                }
                 Ping(client_id);
                 total_size += static_cast<int64_t>(segment.size);
                 MasterMetricManager::instance().inc_total_mem_capacity(
@@ -9701,6 +10157,9 @@ tl::expected<void, SerializationError> MasterService::ApplySnapshotState(
             LOG(ERROR) << "[Restore] Failed to get all segments, error: "
                        << err;
         }
+    }
+    for (const auto& [client_id, host_id] : restored_hosts) {
+        UpdateClientHostId(client_id, host_id);
     }
 
     return {};
@@ -9913,6 +10372,9 @@ MasterService::EvictTenantMemoryForQuota(const TenantId& tenant_id,
                 if (tenant_state.Empty()) {
                     shard->tenants.erase(tenant_it);
                 }
+            }
+            for (auto& replicas : deferred_replicas) {
+                ReleaseStorageGroupReplicas(replicas);
             }
         }
     };
@@ -10562,7 +11024,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
                         evicted_shards.set(c.shard_idx);
                     }
                 }
-                deferred_replicas.clear();
+                ReleaseStorageGroupReplicas(deferred_replicas);
             }
         };
 
@@ -10656,7 +11118,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
                         }
                     }
                 }
-                deferred_replicas.clear();
+                ReleaseStorageGroupReplicas(deferred_replicas);
             }
         } else if (!soft_pin_objects.empty()) {
             // Second pass B: Prioritize evicting objects without soft pin,
@@ -10724,7 +11186,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
                         }
                     }
                 }
-                deferred_replicas.clear();
+                ReleaseStorageGroupReplicas(deferred_replicas);
             }
         } else {
             LOG(ERROR) << "Error in second pass eviction: target_evict_num="
@@ -11090,6 +11552,7 @@ void MasterService::ClientMonitorFunc() {
                             dec_capacities.push_back(metrics_dec_capacity);
                             client_ids.push_back(client_id);
                             segment_names.push_back(seg.name);
+                            OnSegmentUnmountedLocked(seg);
                         } else {
                             LOG(ERROR) << "client_id=" << client_id
                                        << ", segment_name=" << seg.name
@@ -11101,6 +11564,12 @@ void MasterService::ClientMonitorFunc() {
                 }
             }  // Release the mutex before long-running ClearInvalidHandles and
                // avoid deadlocks
+
+            for (const auto& client_id : expired_clients) {
+                network_transfer_cost_table_.RemoveClient(client_id);
+                std::lock_guard<std::mutex> lock(network_state_mutex_);
+                last_network_report_sequence_.erase(client_id);
+            }
 
             // Always clean up invalid handles when there are expired clients,
             // even if no memory segments were unmounted. This is necessary
@@ -11210,6 +11679,7 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
             return false;
         }
     }
+    UnregisterEndpointOwner(snapshot.segment_id);
 
     {
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
@@ -11747,6 +12217,19 @@ MasterService::MetadataSerializer::DeserializeShard(const msgpack::object& obj,
 
         it->second.lease_timeout = metadata_ptr->lease_timeout;
         it->second.object_checksum = metadata_ptr->object_checksum;
+        if (service_->active_push_hijack_) {
+            std::shared_lock<std::shared_mutex> config_lock(
+                service_->storage_group_config_mutex_);
+            const size_t group_count =
+                service_->storage_group_manager_->storageGroupNum();
+            it->second.storage_group_placement =
+                group_count > 0 &&
+                it->second.CountReplicas(&Replica::fn_is_memory_replica) ==
+                    group_count;
+            // A restored object represents an already settled write. Normal
+            // removal/eviction must not become a new put failure.
+            it->second.storage_group_completion_recorded = true;
+        }
 
         // Recompute disk_object_count for restored metadata
         if (it->second.HasReplica([](const Replica& r) {

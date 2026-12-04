@@ -588,12 +588,13 @@ int TransferEngineImpl::sendNotifyByName(
     return metadata_->sendNotify(remote_agent, notify_msg, peer_desc);
 }
 
-int TransferEngineImpl::probePeerAliveByID(SegmentID target_id) {
+int TransferEngineImpl::probePeerAliveByID(SegmentID target_id,
+                                           uint64_t* rtt_us) {
     auto desc = metadata_->getSegmentDescByID(target_id);
     if (!desc) {
         return ERR_METADATA;
     }
-    return metadata_->sendProbe(desc->name);
+    return metadata_->sendProbe(desc->name, rtt_us);
 }
 
 Transport::SegmentHandle TransferEngineImpl::openSegment(

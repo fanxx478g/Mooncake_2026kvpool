@@ -258,7 +258,8 @@ class TransferMetadata {
 
     int sendNotify(const std::string &peer_server_name,
                    const NotifyDesc &local_desc, NotifyDesc &peer_desc);
-    int sendProbe(const std::string &peer_server_name);
+    int sendProbe(const std::string &peer_server_name,
+                  uint64_t *rtt_us = nullptr);
 
     void dumpMetadataContent(const std::string &segment_name = "",
                              uint64_t offset = 0, uint64_t length = 0);

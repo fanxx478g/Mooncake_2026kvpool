@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <csignal>
 #include <memory>
 #include <string>
@@ -139,6 +140,10 @@ class MasterClient {
         ErrorCode>
     BatchQueryIp(const std::vector<UUID>& client_ids);
 
+    [[nodiscard]] tl::expected<void, ErrorCode>
+    ReportNetworkTransferSamples(
+        uint64_t sequence, const std::vector<NetworkTransferSample>& samples);
+
     /**
      * @brief Batch clear KV cache for specified object keys on a specific
      * segment for a given client.
@@ -164,6 +169,14 @@ class MasterClient {
     [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
     GetReplicaList(const std::string& object_key, const std::string& tenant_id);
 
+    // Requester-aware variants use separate RPC names; the legacy methods
+    // above retain their original signatures and wire behavior.
+    [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
+    GetReplicaListForRequester(const std::string& object_key);
+    [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
+    GetReplicaListForRequester(const std::string& object_key,
+                               const std::string& tenant_id);
+
     /**
      * @brief Retrieves replica lists for object keys that match a regex
      * pattern.
@@ -187,6 +200,12 @@ class MasterClient {
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
                         const std::string& tenant_id);
+    [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForRequester(
+        const std::vector<std::string>& object_keys);
+    [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForRequester(const std::vector<std::string>& object_keys,
+                                    const std::string& tenant_id);
 
     /**
      * @brief Starts a put operation
@@ -705,6 +724,7 @@ class MasterClient {
 
     // Metrics for tracking RPC operations
     MasterClientMetric* metrics_;
+    std::atomic<bool> requester_rpc_unsupported_{false};
     // Mutex to insure the Connect function is atomic.
     mutable Mutex connect_mutex_;
     // The address which is passed to the coro_rpc_client
